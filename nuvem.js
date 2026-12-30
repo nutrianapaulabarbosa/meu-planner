@@ -76,9 +76,9 @@
     const p = pull().then(() => true, () => false);
     // com cópia no aparelho, espera no máximo 3 s pela nuvem; sem cópia, espera a nuvem
     if (c) await Promise.race([p, sleep(3000)]); else while (!(await (pulling ? p : pull().then(() => true, () => false)))) { aviso('Sem conexão. Tentando de novo…'); await sleep(3000); }
-    aviso(''); ready(); push();
+    aviso(''); ready(); push(); subirSons();
     setInterval(() => { if (!document.hidden) pull().catch(() => {}); }, 30000);
-    const back = () => { if (!document.hidden) { push(); pull().catch(() => {}); } };
+    const back = () => { if (!document.hidden) { push(); subirSons(); pull().catch(() => {}); } };
     addEventListener('online', back); addEventListener('focus', back); document.addEventListener('visibilitychange', back);
     addEventListener('offline', () => aviso('Sem internet. O que você escrever fica guardado aqui.'));
   }
@@ -93,10 +93,35 @@
     const { data, error } = await sb.storage.from('planner').createSignedUrls(ids, 604800); if (error) throw error;
     data.forEach((x, i) => { if (x.signedUrl) urls[ids[i]] = { u: x.signedUrl, t: Date.now() }; }); set(key('fotos'), urls);
   }
+  // Áudios: ficam primeiro no aparelho e sobem quando houver internet, pra nenhuma gravação se perder.
+  let sdb = null, sobe = false; const sons = {};
+  const banco = () => sdb ??= new Promise((ok, no) => { const q = indexedDB.open('planner-audios', 1); q.onupgradeneeded = () => q.result.createObjectStore('a', { keyPath: 'id' }); q.onsuccess = () => ok(q.result); q.onerror = () => { sdb = null; no(q.error); }; });
+  const loja = async (m, f) => { const d = await banco(); return new Promise((ok, no) => { const t = d.transaction('a', m), q = f(t.objectStore('a')); t.oncomplete = () => ok(q.result); t.onerror = t.onabort = () => no(t.error); }); };
+  const envia = (x) => sb.storage.from('planner').upload(x.id, new Blob([x.buf], { type: x.type }), { contentType: x.type, cacheControl: '31536000' }).then(({ error }) => { if (error && !/exists|duplicate/i.test(error.message)) throw error; });
+  async function subirSons() {
+    if (sobe || !uid || !navigator.onLine) return; sobe = true;
+    try {
+      for (const x of (await loja('readonly', (o) => o.getAll())).filter((x) => x.id.startsWith(uid + '/'))) {
+        if (x.del) { const { error } = await sb.storage.from('planner').remove([x.id]); if (error) throw error; await loja('readwrite', (o) => o.delete(x.id)); }
+        else if (!x.up) { await envia(x); if (await loja('readonly', (o) => o.get(x.id)).then((y) => y && !y.del)) await loja('readwrite', (o) => o.put({ ...x, up: 1 })); }
+      }
+    } catch (_) {} finally { sobe = false; }
+  }
   let need = new Set(), nt;
   window.PLANNER = {
+    async guardaSom(blob) {
+      const type = blob.type.split(';')[0] || 'audio/mp4', id = uid + '/' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7) + (/webm/.test(type) ? '.webm' : /ogg/.test(type) ? '.ogg' : '.m4a'), x = { id, type, buf: await blob.arrayBuffer(), up: 0 };
+      try { await loja('readwrite', (o) => o.put(x)); subirSons(); } catch (_) { await envia(x); }
+      sons[id] = URL.createObjectURL(blob); return id;
+    },
+    async som(id) {
+      if (sons[id]) return sons[id]; let x = await loja('readonly', (o) => o.get(id)).catch(() => null), b = x && !x.del && new Blob([x.buf], { type: x.type });
+      if (!b) { const { data, error } = await sb.storage.from('planner').download(id); if (error) throw error; b = data; const buf = await b.arrayBuffer(); loja('readwrite', (o) => o.put({ id, type: b.type, buf, up: 1 })).catch(() => {}); }
+      return sons[id] ??= URL.createObjectURL(b);
+    },
+    async apagaSom(id) { if (sons[id]) { URL.revokeObjectURL(sons[id]); delete sons[id]; } try { await loja('readwrite', (o) => o.put({ id, del: 1 })); subirSons(); } catch (_) { await sb.storage.from('planner').remove([id]); } },
     foto(id) { const c = urls[id]; if ((!c || Date.now() - c.t > 5 * 864e5) && !asked[id]) { asked[id] = 1; need.add(id); clearTimeout(nt); nt = setTimeout(() => { const l = [...need]; need = new Set(); sign(l).then(() => window.PLANNER.redraw?.(), () => l.forEach((x) => delete asked[x])); }, 30); } return c ? c.u : 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; },
-    async sair() { if (Object.keys(Q).length) { await push(); if (Object.keys(Q).length && !window.PLANNER.forcar) { window.PLANNER.forcar = 1; return 'Ainda há coisas que não subiram. Toque de novo pra sair mesmo assim.'; } } ['copia', 'fila', 'fotos'].forEach((n) => localStorage.removeItem(key(n))); await sb.auth.signOut({ scope: 'local' }); location.reload(); }
+    async sair() { if (Object.keys(Q).length) { await push(); if (Object.keys(Q).length && !window.PLANNER.forcar) { window.PLANNER.forcar = 1; return 'Ainda há coisas que não subiram. Toque de novo pra sair mesmo assim.'; } } await subirSons(); const falta = await loja('readonly', (o) => o.getAll()).then((l) => l.some((x) => !x.up && !x.del), () => false); if (falta && !window.PLANNER.forcar) { window.PLANNER.forcar = 1; return 'Há uma gravação que ainda não subiu. Toque de novo pra sair mesmo assim.'; } await loja('readwrite', (o) => o.clear()).catch(() => {}); ['copia', 'fila', 'fotos'].forEach((n) => localStorage.removeItem(key(n))); await sb.auth.signOut({ scope: 'local' }); location.reload(); }
   };
   window.claude = { use: async (n) => { if (n !== 'db' && n !== 'assets') return null; await start; return n === 'db' ? db : assets; } };
   sb.auth.getSession().then(({ data }) => { if (data?.session) enter(data.session.user.id); else login(''); }, () => login(''));
